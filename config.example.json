@@ -3,6 +3,6 @@
   "port": 25565,
   "username": "you@example.com",
   "auth": "microsoft",
-  "version": "1.21",
+  "version": "1.21.11",
   "webhookUrl": "https://discord.com/api/webhooks/YOUR_WEBHOOK_URL"
 }

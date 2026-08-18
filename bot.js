@@ -33,7 +33,7 @@ function loadConfig() {
   return {
     port: 25565,          // Port (default 25565)
     auth: 'microsoft',
-    version: '1.21',      // Set to false for auto-detect or e.g. '1.20.4'
+    version: '1.21.11',   // Highest version mineflayer supports; server is 26.1.2 via ViaVersion
     webhookUrl: '',
     ...config
   };
