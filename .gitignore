@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Local configuration (contains account + webhook secrets)
+config.json
+config.local.json
+.env
+.env.*
+!.env.example
+
+# Minecraft / mineflayer auth cache
+.minecraft-cache/
+nmp-cache/
+*_cache.json
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
