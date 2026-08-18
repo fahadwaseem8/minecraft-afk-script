@@ -10,9 +10,6 @@
     "minDelay": 20000,
     "maxDelay": 40000,
     "drift": true,
-    "reactive": true,
-    "probeGap": 4000,
-    "afkCommand": null,
     "only": null
   }
 }

@@ -75,14 +75,7 @@ function createBot() {
 
     stopAntiAfk = startAntiAfk(bot, {
       ...CONFIG.antiAfk,
-      log: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`),
-      onAfkChange: (isAfk) => {
-        if (isAfk) {
-          sendWebhook('Marked AFK', `Server flagged **${bot.username}** as AFK. Probing actions to clear it.`, 16776960);
-        } else {
-          sendWebhook('AFK Cleared', `**${bot.username}** is no longer marked AFK.`, 65280);
-        }
-      }
+      log: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`)
     });
   });
 

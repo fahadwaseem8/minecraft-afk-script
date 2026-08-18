@@ -24,5 +24,3 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Learned anti-AFK calibration data
-afk-stats.json

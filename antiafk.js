@@ -1,26 +1,19 @@
-// Anti-AFK actions, AFK-state detection, and a reactive un-AFK routine.
+// Anti-AFK routine.
 //
-// Different servers reset their AFK timer on different signals. The three
-// families that matter, roughly in order of how often they are the one being
-// checked:
+// The server's chat is encrypted, so the bot cannot read AFK announcements and
+// there is no feedback signal to calibrate against. Instead of trying to detect
+// state, we just keep a steady mix of real client activity going, covering the
+// three families of signal an AFK check might watch:
 //
 //   1. Head rotation  - yaw/pitch changes. AFK pools move you without turning,
 //                       so plugins that want to defeat them watch rotation only.
 //   2. Displacement   - actual X/Z change. Holding 'forward' against a wall
 //                       moves you zero blocks, so the server never sees it.
-//   3. Interaction    - dig / use-item / hotbar / inventory packets. Used by
-//                       plugins that ignore movement entirely.
+//   3. Interaction    - dig / use-item / hotbar packets. Used by plugins that
+//                       ignore movement entirely.
 //
-// Because this server announces AFK status in chat, we do not have to guess
-// which family it uses. We watch for the announcement and, when it fires, walk
-// through the actions one at a time until the server says we are back. Whatever
-// cleared it is recorded in the stats file and tried first next time.
-
-import { readFileSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
+// The observed idle threshold is roughly five minutes but varies, so the action
+// interval is kept far below it rather than tuned close to the edge.
 
 const rand = (min, max) => min + Math.random() * (max - min);
 const randInt = (min, max) => Math.floor(rand(min, max + 1));
@@ -101,13 +94,6 @@ async function hotbar(bot) {
   }
 }
 
-// Opening your own inventory is a real window packet on the wire.
-async function inventory(bot) {
-  const window = await bot.openInventory();
-  await sleep(rand(400, 900));
-  window.close();
-}
-
 // Right-click with an empty hand: a use-item packet with no side effects.
 // Skipped when holding something, so we never eat, shoot, or place anything.
 async function useItem(bot) {
@@ -130,6 +116,9 @@ async function punch(bot) {
   bot.stopDigging();
 }
 
+// Note: there is deliberately no "open inventory" action. Opening your own
+// inventory is client-side in vanilla and sends no packet, so it could never
+// register as activity - and mineflayer has no bot.openInventory to call.
 export const ACTIONS = {
   look: lookAround,
   shuffle,
@@ -137,109 +126,33 @@ export const ACTIONS = {
   sneak,
   swing,
   hotbar,
-  inventory,
   useItem,
   punch
 };
-
-// --- AFK state detection ----------------------------------------------------
-
-// Servers phrase this differently, so match on intent rather than one format.
-// The "off" patterns are checked first: "X is no longer AFK" would otherwise
-// also match an "on" pattern.
-const AFK_OFF = [
-  /no longer (afk|away)/i,
-  /(is|are) back\b/i,
-  /returned from afk/i,
-  /not afk anymore/i,
-  /afk (mode )?(off|disabled)/i
-];
-
-const AFK_ON = [
-  /(is|are) now afk/i,
-  /(is|are) now away/i,
-  /went afk/i,
-  /marked .* as afk/i,
-  /afk (mode )?(on|enabled)/i
-];
-
-function classify(message) {
-  if (AFK_OFF.some((re) => re.test(message))) return false;
-  if (AFK_ON.some((re) => re.test(message))) return true;
-  return null;                        // unrelated line
-}
-
-// Only trust a line that is actually about us. Server AFK broadcasts name the
-// player; messages addressed to us say "you".
-function concernsSelf(bot, message) {
-  return message.includes(bot.username) || /\byou\b/i.test(message);
-}
-
-// Essentials and most forks also tag the tab list, which is more reliable than
-// chat parsing when it is present. Only the decoration around the name counts:
-// a player literally called "AfkKing" must not read as permanently AFK.
-function tabListSaysAfk(bot) {
-  const self = bot.players?.[bot.username];
-  if (!self?.displayName) return null;
-
-  const shown = self.displayName.toString();
-  const decoration = shown.split(bot.username).join(' ');
-  if (!decoration.trim()) return false;
-  return /afk/i.test(decoration);
-}
-
-// --- learned stats ----------------------------------------------------------
-
-function loadStats(file) {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return { cleared: {}, failed: {}, thresholdMs: null };
-  }
-}
-
-function saveStats(file, stats) {
-  try {
-    writeFileSync(file, JSON.stringify(stats, null, 2));
-  } catch {
-    // Stats are an optimisation, not worth crashing the bot over.
-  }
-}
 
 // --- main -------------------------------------------------------------------
 
 export function startAntiAfk(bot, opts = {}) {
   const {
-    minDelay = 20000,     // ms between routine action bursts (randomised)
+    minDelay = 20000,     // ms between action bursts (randomised in this range)
     maxDelay = 40000,
     drift = true,         // constant slow head movement between bursts
-    reactive = true,      // probe through actions when the server marks us AFK
-    probeGap = 4000,      // ms to wait for the server to react to each probe
-    afkCommand = null,    // last-resort toggle, e.g. '/afk' on Essentials
     only = null,          // restrict the action list, e.g. ['look', 'shuffle']
-    statsFile = join(__dirname, 'afk-stats.json'),
-    onAfkChange = () => {},
     log = () => {}
   } = opts;
 
-  const names = only ?? Object.keys(ACTIONS);
-  const stats = loadStats(statsFile);
+  const names = (only ?? Object.keys(ACTIONS)).filter((n) => ACTIONS[n]);
+  if (!names.length) throw new Error('anti-afk: no valid actions configured');
 
   let stopped = false;
-  let busy = false;          // one action at a time, so the probe and the
-  let afk = false;           // ...scheduler never fight over control states
-  let probing = false;
+  let busy = false;         // one action at a time, so bursts cannot overlap
   let recent = [];
-  let lastActionAt = Date.now();
-  let lastClearedAt = 0;     // when the server last took us out of AFK
-  let tabTagSeen = false;    // does this server decorate the tab list at all?
 
   async function run(name) {
     if (busy) return false;
     busy = true;
     try {
       await ACTIONS[name](bot);
-      lastActionAt = Date.now();
       return true;
     } catch (err) {
       log(`anti-afk: ${name} failed - ${err.message}`);
@@ -259,91 +172,6 @@ export function startAntiAfk(bot, opts = {}) {
       }, 1000)
     : null;
 
-  function setAfk(next, source) {
-    if (next === afk) return;
-    afk = next;
-
-    if (afk) {
-      // Time since our last action approximates the server's idle threshold,
-      // which is what minDelay/maxDelay need to stay under.
-      const idle = Date.now() - lastActionAt;
-      if (!stats.thresholdMs || idle < stats.thresholdMs) stats.thresholdMs = idle;
-      saveStats(statsFile, stats);
-      log(`marked AFK (via ${source}, idle ~${Math.round(idle / 1000)}s)`);
-    } else {
-      lastClearedAt = Date.now();
-      log(`no longer AFK (via ${source})`);
-    }
-
-    onAfkChange(afk);
-    if (afk && reactive) probe();
-  }
-
-  bot.on('messagestr', (message) => {
-    if (!bot.username || !concernsSelf(bot, message)) return;
-    const verdict = classify(message);
-    if (verdict !== null) setAfk(verdict, 'chat');
-  });
-
-  // A server that never tags the tab list would otherwise report "not AFK"
-  // every 3s and cancel out what we learned from chat, so negative verdicts
-  // only count once we have seen this server use a tag at least once.
-  const tabTimer = setInterval(() => {
-    const verdict = tabListSaysAfk(bot);
-    if (verdict === true) {
-      tabTagSeen = true;
-      setAfk(true, 'tab list');
-    } else if (verdict === false && tabTagSeen) {
-      setAfk(false, 'tab list');
-    }
-  }, 3000);
-
-  // Walk the actions one at a time, waiting after each to see whether the
-  // server clears our AFK flag. Whichever one works is recorded and tried
-  // first next time, so this converges after a round or two.
-  async function probe() {
-    if (probing) return;          // a second AFK notice must not race the first
-    probing = true;
-
-    try {
-      const order = [...names].sort(
-        (a, b) => (stats.cleared[b] ?? 0) - (stats.cleared[a] ?? 0)
-      );
-
-      for (const name of order) {
-        if (stopped || !afk) break;
-
-        while (busy && !stopped) await sleep(200);
-        const startedAt = Date.now();
-        log(`probing with '${name}' to clear AFK...`);
-        await run(name);
-        await sleep(probeGap);
-
-        // Credit on an observed clear rather than on the current flag: a busy
-        // server can mark us AFK again before the probe gap is even up, and
-        // that must not rob the action of its win.
-        if (lastClearedAt >= startedAt) {
-          stats.cleared[name] = (stats.cleared[name] ?? 0) + 1;
-          saveStats(statsFile, stats);
-          log(`'${name}' cleared AFK (has worked ${stats.cleared[name]}x)`);
-          return;
-        }
-        stats.failed[name] = (stats.failed[name] ?? 0) + 1;
-      }
-
-      saveStats(statsFile, stats);
-
-      if (afk && afkCommand) {
-        log(`no action cleared AFK, falling back to '${afkCommand}'`);
-        bot.chat(afkCommand);
-        return;
-      }
-      if (afk) log('no action cleared AFK - see afk-stats.json');
-    } finally {
-      probing = false;
-    }
-  }
-
   (async function loop() {
     while (!stopped) {
       await sleep(rand(minDelay, maxDelay));
@@ -358,10 +186,11 @@ export function startAntiAfk(bot, opts = {}) {
     }
   })();
 
+  log(`anti-afk started (${names.length} actions, every ${minDelay / 1000}-${maxDelay / 1000}s, drift ${drift ? 'on' : 'off'})`);
+
   return function stopAntiAfk() {
     stopped = true;
     if (driftTimer) clearInterval(driftTimer);
-    clearInterval(tabTimer);
     for (const c of ['forward', 'back', 'left', 'right', 'jump', 'sneak']) {
       bot.setControlState(c, false);
     }
