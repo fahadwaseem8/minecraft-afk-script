@@ -1,4 +1,6 @@
 import mineflayer from 'mineflayer';
+import { startAntiAfk } from './antiafk.js';
+import { createWebhook } from './webhook.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -35,31 +37,24 @@ function loadConfig() {
     auth: 'microsoft',
     version: '1.21.11',   // Highest version mineflayer supports; server is 26.1.2 via ViaVersion
     webhookUrl: '',
+    antiAfk: {},          // Action set + timing, see antiafk.js
+    mirrorLogs: true,     // Also relay every console line to the webhook
     ...config
   };
 }
 
 const CONFIG = loadConfig();
 
-async function sendWebhook(title, description, color = 16711680) {
-  if (!CONFIG.webhookUrl || CONFIG.webhookUrl.includes('YOUR_WEBHOOK_URL')) return;
-  try {
-    await fetch(CONFIG.webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        embeds: [{
-          title: title,
-          description: description,
-          color: color, // Green: 65280, Yellow: 16776960, Red: 16711680
-          timestamp: new Date().toISOString()
-        }]
-      })
-    });
-  } catch (err) {
-    console.error('Webhook error:', err.message);
-  }
+const WEBHOOK = createWebhook(CONFIG.webhookUrl);
+
+// Colours: green 65280, yellow 16776960, red 16711680
+function sendWebhook(title, description, color = 16711680) {
+  WEBHOOK.postEmbed(title, description, color);
 }
+
+// Mirror console.log/warn/error into the webhook. Installed after the config
+// loads so startup errors above still go to stdout only.
+if (CONFIG.mirrorLogs) WEBHOOK.mirrorConsole();
 
 function createBot() {
   console.log(`[${new Date().toLocaleTimeString()}] Connecting to ${CONFIG.host}...`);
@@ -72,18 +67,23 @@ function createBot() {
     version: CONFIG.version
   });
 
-  let antiAfkInterval;
+  let stopAntiAfk = null;
 
   bot.once('spawn', () => {
     console.log(`[${new Date().toLocaleTimeString()}] Bot joined as ${bot.username}`);
     sendWebhook('AFK Bot Online', `Bot **${bot.username}** successfully joined **${CONFIG.host}**.`, 65280);
 
-    // Anti-AFK: Swing arm and jump periodically
-    antiAfkInterval = setInterval(() => {
-      bot.swingArm('right');
-      bot.setControlState('jump', true);
-      setTimeout(() => bot.setControlState('jump', false), 400);
-    }, 45000);
+    stopAntiAfk = startAntiAfk(bot, {
+      ...CONFIG.antiAfk,
+      log: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`),
+      onAfkChange: (isAfk) => {
+        if (isAfk) {
+          sendWebhook('Marked AFK', `Server flagged **${bot.username}** as AFK. Probing actions to clear it.`, 16776960);
+        } else {
+          sendWebhook('AFK Cleared', `**${bot.username}** is no longer marked AFK.`, 65280);
+        }
+      }
+    });
   });
 
   bot.on('kicked', (reason) => {
@@ -93,7 +93,7 @@ function createBot() {
   });
 
   bot.on('end', (reason) => {
-    clearInterval(antiAfkInterval);
+    stopAntiAfk?.();
     console.log(`[${new Date().toLocaleTimeString()}] Disconnected:`, reason);
     sendWebhook('Server Maintenance / Disconnect', `Disconnected from **${CONFIG.host}** (Server restarting or closed connection).`, 16776960);
   });
@@ -106,10 +106,11 @@ function createBot() {
   // Graceful shutdown handlers when PC turns off or script is terminated
   const handleShutdown = async (signal) => {
     console.log(`[${new Date().toLocaleTimeString()}] Received ${signal}, shutting down bot gracefully...`);
-    clearInterval(antiAfkInterval);
+    stopAntiAfk?.();
     try {
-      await sendWebhook('AFK Bot Offline', `Bot **${CONFIG.username}** gracefully shutting down (PC shutdown / stop signal).`, 16776960);
+      sendWebhook('AFK Bot Offline', `Bot **${CONFIG.username}** gracefully shutting down (PC shutdown / stop signal).`, 16776960);
       bot.quit('PC Shutting Down');
+      await WEBHOOK.flush();
     } catch (e) {
       // Ignore errors during emergency cleanup
     }

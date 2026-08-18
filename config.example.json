@@ -4,5 +4,15 @@
   "username": "you@example.com",
   "auth": "microsoft",
   "version": "1.21.11",
-  "webhookUrl": "https://discord.com/api/webhooks/YOUR_WEBHOOK_URL"
+  "webhookUrl": "https://discord.com/api/webhooks/YOUR_WEBHOOK_URL",
+  "mirrorLogs": true,
+  "antiAfk": {
+    "minDelay": 20000,
+    "maxDelay": 40000,
+    "drift": true,
+    "reactive": true,
+    "probeGap": 4000,
+    "afkCommand": null,
+    "only": null
+  }
 }
